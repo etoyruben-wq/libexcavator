@@ -1,0 +1,90 @@
+#version 450
+/*
+ * vpack_patch_vulkan.comp (v1.1.1 Reference Compute Shader)
+ * Cross-Vendor Vulkan Compute Shader (NVIDIA / AMD / Intel / SteamOS / Android)
+ * Zero-Float Q2.14 In-Place V-PACK VRAM Patching via integer bitCount() (POPCNT).
+ */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Block64Hdr {
+    uint mask_lo;
+    uint mask_hi;
+    uint pool_offset;
+    uint count_flags;
+};
+
+struct FramePatch {
+    uint node_idx;
+    uint val_and_tag;
+};
+
+layout(std430, binding = 0) readonly buffer HeaderBuf {
+    Block64Hdr headers[];
+};
+
+layout(std430, binding = 1) readonly buffer LockBuf {
+    uvec2 lock_masks[];
+};
+
+layout(std430, binding = 2) coherent buffer PayloadPoolBuf {
+    uint pool_words[];
+};
+
+layout(std430, binding = 3) readonly buffer PatchStreamBuf {
+    FramePatch patches[];
+};
+
+layout(push_constant) uniform PushConsts {
+    uint num_patches;
+    uint total_nodes;
+    uint pool_used;
+    uint has_locks;
+} pc;
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= pc.num_patches) return;
+
+    FramePatch pkt = patches[tid];
+    if (pkt.node_idx >= pc.total_nodes) return;
+
+    uint new_q14_u16 = pkt.val_and_tag & 0xFFFFu;
+    if (new_q14_u16 == 0u) return;
+
+    uint blk = pkt.node_idx >> 6u;
+    uint bit = pkt.node_idx & 63u;
+    bool is_hi = (bit >= 32u);
+    uint sub_bit = bit & 31u;
+    uint bit_mask = 1u << sub_bit;
+
+    if (pc.has_locks != 0u) {
+        uvec2 lmask = lock_masks[blk];
+        uint lhalf = is_hi ? lmask.y : lmask.x;
+        if ((lhalf & bit_mask) != 0u) return;
+    }
+
+    Block64Hdr hdr = headers[blk];
+    uint ahalf = is_hi ? hdr.mask_hi : hdr.mask_lo;
+    if ((ahalf & bit_mask) == 0u) return;
+
+    uint lower_mask = bit_mask - 1u;
+    uint rank = is_hi
+        ? (uint(bitCount(hdr.mask_lo)) + uint(bitCount(hdr.mask_hi & lower_mask)))
+        : uint(bitCount(hdr.mask_lo & lower_mask));
+
+    if (hdr.pool_offset > pc.pool_used || rank >= (pc.pool_used - hdr.pool_offset)) return;
+    uint slot_idx = hdr.pool_offset + rank;
+
+    uint word_idx  = slot_idx >> 1u;
+    uint shift_amt = (slot_idx & 1u) * 16u;
+    uint clear_msk = ~(0xFFFFu << shift_amt);
+
+    uint old_w = pool_words[word_idx];
+    for (;;) {
+        uint desired = (old_w & clear_msk) | (new_q14_u16 << shift_amt);
+        uint prev = atomicCompSwap(pool_words[word_idx], old_w, desired);
+        if (prev == old_w) break;
+        old_w = prev;
+    }
+}

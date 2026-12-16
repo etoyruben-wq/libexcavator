@@ -1,0 +1,11 @@
+# Build outputs
+bench_vpack
+bench_gpu_nvidia
+bench_gpu_amd
+excavator_bench.exe
+*.spv
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
